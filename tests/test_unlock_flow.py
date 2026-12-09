@@ -9,6 +9,8 @@ Run: python3 -m unittest -v tests/test_unlock_flow.py
 """
 import hashlib
 import os
+import re
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -17,6 +19,33 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / 'sbin' / 'cmp100-unlock').read_text()
 MOCKS = (ROOT / 'tests' / 'mocks.sh').read_text()
+
+
+def snapshot(root, skip=()):
+    """Every path under root -> its content, symlink target or 'dir', plus mode bits.
+
+    Two equal snapshots mean nothing under root was created, removed, rewritten,
+    relinked or chmod-ed. Used to prove a dry run writes nothing.
+    """
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            f = Path(dirpath) / name
+            rel = str(f.relative_to(root))
+            if rel in skip:
+                continue
+            st = f.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ('link', os.readlink(f))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ('dir', stat.S_IMODE(st.st_mode))
+            else:
+                out[rel] = ('file', stat.S_IMODE(st.st_mode), f.read_bytes())
+    return out
+
+
+def changed_paths(before, after):
+    return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
 
 
 class Flow(unittest.TestCase):
@@ -82,15 +111,18 @@ class Flow(unittest.TestCase):
                        POLICY_SHA=hashlib.sha256(b'POLICYUCODE').hexdigest(),
                        VECTOR_SHA=hashlib.sha256(b'VECTORUCODE').hexdigest())
             env.update(env_extra or {})
+            # 'events' is the mocks' own call log, not something the script writes.
+            before = snapshot(p, skip={'events'})
             r = subprocess.run(['bash', str(p / 'script.sh'), *args], env=env,
                                capture_output=True, text=True, timeout=30)
+            changed = changed_paths(before, snapshot(p, skip={'events'}))
             events = (p / 'events').read_text() if (p / 'events').exists() else ''
             regs = {b: (p / f'regs/{b}/tensor').read_text() for b in ['0000:01:00.0', '0000:05:00.0']}
             fw = (p / 'lib/firmware/nvidia/gv100/acr/ucode_load.bin').read_text()
             autoprobe = (p / 'sys/bus/pci/drivers_autoprobe').read_text()
             marker_left = (p / 'var/lib/cmp100-unlock/in-progress').exists()
             return dict(rc=r.returncode, out=r.stdout + r.stderr, ev=events, regs=regs,
-                        fw=fw, autoprobe=autoprobe, marker=marker_left)
+                        fw=fw, autoprobe=autoprobe, marker=marker_left, changed=changed)
 
     def test_full_unlock_two_cards(self):
         x = self.run_script()
@@ -352,6 +384,328 @@ class Flow(unittest.TestCase):
         x = self.run_script(pre=pre, env_extra={'MOCK_HELD_NODES': 'nvidia0'})
         self.assertNotEqual(x['rc'], 0)
         self.assertIn('on a target card is open', x['out'])
+
+    # ---- dry run ----
+    # Mocked commands that change hardware or the system. A dry run may read
+    # registers and config space (busybox devmem/setpci without a value, nvidia-smi),
+    # but none of these may appear in the event log.
+    DRY_FORBIDDEN = ['write ', 'insmod', 'rmmod', 'modprobe', 'misc1_write', 'xp_write',
+                     'systemctl stop', 'systemctl start', 'cmp100-memclk']
+
+    def assert_no_writes(self, x):
+        self.assertEqual(x['changed'], [], 'dry run changed files in the sandbox')
+        for forbidden in self.DRY_FORBIDDEN:
+            self.assertNotIn(forbidden, x['ev'], f'dry run ran a mutating command: {forbidden}')
+        setpci_writes = [line for line in x['ev'].splitlines()
+                         if line.startswith('setpci') and '=' in line]
+        self.assertEqual(setpci_writes, [], 'dry run wrote PCI config space')
+        self.assertEqual(x['regs'], {'0000:01:00.0': '0x00000999', '0000:05:00.0': '0x00000999'})
+        self.assertEqual(x['fw'], 'STOCKUCODE')
+        self.assertEqual(x['autoprobe'], '1')
+        self.assertFalse(x['marker'])
+
+    def test_dry_run_writes_nothing_and_prints_plan(self):
+        x = self.run_script(['--dry-run'])
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assert_no_writes(x)
+        out = x['out']
+        self.assertIn('DRY RUN, nothing will be changed', out)
+        self.assertIn('DRY-RUN complete: nothing was changed', out)
+        for bdf in ['0000:01:00.0', '0000:05:00.0']:
+            self.assertIn(f'would: {bdf}: unbind nvidia (driver_override=test-hold), secondary bus reset', out)
+            self.assertIn(f'would: {bdf}: Tensor unlock: insmod', out)
+        self.assertIn('would: rmmod nvidia_uvm (reloaded afterwards)', out)
+        self.assertIn('would: modprobe --config /dev/null nouveau modeset=2 noaccel=1 runpm=0', out)
+        self.assertIn('CAP_EXP+30.w=0003:000f', out)
+        self.assertIn('nvidia-smi', x['ev'], 'the read-only nvidia-smi check still runs')
+        # Control: the same sandbox without --dry-run does change things, so an
+        # empty change list above is a real result, not a blind snapshot.
+        real = self.run_script()
+        self.assertEqual(real['rc'], 0, real['out'])
+        self.assertNotEqual(real['changed'], [])
+
+    def test_dry_run_env_var_and_hbm_plan(self):
+        x = self.run_script(env_extra={'CMP100_DRY_RUN': '1', 'CMP100_HBM': '877'})
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assert_no_writes(x)
+        self.assertIn('would: 0000:01:00.0: cmp100-memclk apply 0000:01:00.0', x['out'])
+        self.assertIn('would: 0000:05:00.0: cmp100-memclk apply 0000:05:00.0', x['out'])
+        # CMP100_DRY_RUN=0 is a normal run
+        x = self.run_script(env_extra={'CMP100_DRY_RUN': '0'})
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assertEqual(x['regs']['0000:01:00.0'], '0x00000888')
+
+    def test_dry_run_gen2_plans_signed_writes(self):
+        x = self.run_script(['--dry-run', '--gen2'])
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assert_no_writes(x)
+        self.assertNotIn('secondary bus reset', x['out'])
+        self.assertEqual(x['out'].count("PCIe policy 0x88610=1: insmod"), 2)
+        self.assertEqual(x['out'].count("PCIe vector 0x8872c=6: insmod"), 2)
+
+    def test_dry_run_reports_firmware_restore_without_doing_it(self):
+        def pre(p, put):
+            put('lib/firmware/nvidia/gv100/acr/ucode_load.bin', 'POLICYUCODE')
+        x = self.run_script(['--dry-run'], pre=pre)
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assertIn('interrupted run', x['out'])
+        self.assertIn('would: restore stock firmware', x['out'])
+        self.assertEqual(x['fw'], 'POLICYUCODE', 'dry run must leave the firmware alone')
+        self.assertEqual(x['changed'], [])
+
+    def test_dry_run_keeps_every_refusal(self):
+        """Safety checks still stop a dry run, exactly where a real run would stop."""
+        def unknown_fw(p, put):
+            put('lib/firmware/nvidia/gv100/acr/ucode_load.bin', 'DISTRO-UPDATE')
+
+        def stale_marker(p, put):
+            put('var/lib/cmp100-unlock/in-progress', 'boot-0')
+
+        def nvidia_node(p, put):
+            (p / 'dev').mkdir(parents=True, exist_ok=True)
+            (p / 'dev/nvidia0').touch()
+
+        def nouveau_loaded(p, put):
+            (p / 'sys/module/nouveau').mkdir(parents=True)
+
+        cases = [
+            ('fused', None, {'MOCK_FUSED': '0x00000001'}),
+            ('neither stock nor a known payload', unknown_fw, {}),
+            ('previous run did not finish', stale_marker, {}),
+            ('on a target card is open', nvidia_node, {'MOCK_HELD_NODES': 'nvidia0'}),
+            ('nouveau already loaded', nouveau_loaded, {}),
+            ('unsupported BDF', None, {'CMP100_BDFS': '0000:01:00.1'}),
+        ]
+        for msg, pre, env in cases:
+            with self.subTest(msg):
+                x = self.run_script(['--dry-run'], pre=pre, env_extra=env)
+                self.assertNotEqual(x['rc'], 0, x['out'])
+                self.assertIn(msg, x['out'])
+                self.assertEqual(x['changed'], [])
+                self.assertNotIn('write ', x['ev'])
+                self.assertNotIn('DRY-RUN complete', x['out'])
+
+    def test_dry_run_tensor_plan_follows_card_state(self):
+        # Card 1: Tensor unlocked and Gen3 -> no reset, no signed write planned.
+        # Card 2: Tensor unlocked but Gen1 -> the planned bus reset returns Tensor to
+        # stock, so the plan must include the signed write again.
+        def pre(p, put):
+            put('regs/0000:01:00.0/tensor', '0x00000888')
+            put('regs/0000:01:00.0/lnksta', '3')
+            put('regs/0000:01:00.0/status', '0x10130143')
+            put('regs/0000:05:00.0/tensor', '0x00000888')
+        x = self.run_script(['--dry-run'], pre=pre)
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assertEqual(x['changed'], [])
+        self.assertIn('0000:01:00.0: Tensor already unlocked; no signed write', x['out'])
+        self.assertNotIn('0000:01:00.0: Tensor unlock: insmod', x['out'])
+        self.assertIn('would: 0000:05:00.0: Tensor unlock: insmod', x['out'])
+
+    def test_dry_run_already_unlocked(self):
+        def pre(p, put):
+            for b in ['0000:01:00.0', '0000:05:00.0']:
+                put(f'regs/{b}/tensor', '0x00000888')
+                put(f'regs/{b}/lnksta', '3')
+                put(f'regs/{b}/status', '0x10130143')
+        x = self.run_script(['--dry-run'], pre=pre)
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assertIn('already unlocked; nothing to do', x['out'])
+        self.assertEqual(x['changed'], [])
+
+    def test_dry_run_config_cannot_toggle_it(self):
+        # /etc/cmp100-unlock.conf is sourced after the flag is fixed; a config
+        # that sets CMP100_DRY_RUN=0 does not turn a requested dry run into a real one.
+        def pre(p, put):
+            put('etc/cmp100-unlock.conf', 'CMP100_DRY_RUN=0\n')
+        x = self.run_script(['--dry-run'], pre=pre)
+        self.assertEqual(x['rc'], 0, x['out'])
+        self.assertEqual(x['changed'], [])
+        self.assertIn('DRY-RUN complete', x['out'])
+
+
+# ---------------------------------------------------------------------------
+# install.sh / uninstall.sh dry run.
+#
+# The scripts run against a fake root: every absolute system path in them
+# (/sys, /proc, /etc, /lib, /usr, /var, /run) is rewritten into a temp tree, and
+# every command that changes the system (install, systemctl, apt-get, make, ...)
+# is a logging stub first on PATH. The fake root is snapshotted before and after.
+# ---------------------------------------------------------------------------
+SYS_PATH = re.compile(r'(?<![\w.$/}-])(?=/(?:sys|proc|etc|lib|lib64|usr|var|run)(?:/|\b))')
+
+STUB = """#!/usr/bin/env bash
+printf '%s\\n' "${0##*/} $*" >> "$EVENTS"
+"""
+STUBS = {
+    # mutating commands: log only. If a dry run calls one, the event shows it.
+    'install': '', 'apt-get': '', 'insmod': '', 'rmmod': '', 'modprobe': '',
+    'setpci': '', 'busybox': '', 'zstd': '', 'gcc': 'exit 1\n',
+    'systemctl': 'case $1 in is-enabled|is-active) exit 1;; get-default) echo multi-user.target;; esac\n',
+    'mokutil': 'echo "SecureBoot disabled"\n',
+    'fuser': 'exit 1\n',
+    'nvidia-smi': 'echo ok\n',
+    'modinfo': 'echo "$(uname -r) SMP mod_unload"\n',
+    'make': ('dir=; while (( $# )); do [[ $1 == -C ]] && { dir=$2; shift; }; shift; done\n'
+             '[[ " ${*:-} " == *clean* || -z $dir ]] || : > "$dir/gv100_nouveau_acr_hook.ko"\n'),
+    # stands in for tools/build_payloads.py (the real one needs the real firmware hashes)
+    'python3': ('[[ -n ${MOCK_PAYLOAD_FAIL:-} ]] && exit 1\n'
+                'out=; while (( $# )); do [[ $1 == --output ]] && out=$2; shift; done\n'
+                'mkdir -p "$out"\n'
+                'for n in fecs_sig.candidate-c-504 bl.load-candidate-c ucode_load.tensor-success-lsb-restore '
+                'ucode_load.pcie-policy-88610-1 ucode_load.pcie-vector-8872c-6; do echo "$n" > "$out/$n.bin"; done\n'),
+}
+
+
+class InstallScripts(unittest.TestCase):
+    def sandbox(self, td, script):
+        """Fake root + stubs + rewritten copy of `script`. Returns (root, script path, env)."""
+        td = Path(td)
+        root, bindir, scratch = td / 'root', td / 'bin', td / 'scratch'
+        for d in (root, bindir, scratch):
+            d.mkdir()
+        for name, body in STUBS.items():
+            f = bindir / name
+            f.write_text(STUB + body)
+            f.chmod(0o755)
+        text = SYS_PATH.sub(str(root), (ROOT / script).read_text())
+        text = text.replace('ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)', f'ROOT={ROOT}')
+        out = td / script
+        out.write_text(text)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CMP100_')}
+        env.update(PATH=f'{bindir}:{os.environ["PATH"]}', EVENTS=str(td / 'events'), TMPDIR=str(scratch))
+        return root, out, env
+
+    def run_in(self, td, script, args, env, extra=None):
+        e = dict(env, **(extra or {}))
+        r = subprocess.run(['bash', str(script), *args], env=e, capture_output=True, text=True, timeout=60)
+        ev = Path(td, 'events').read_text() if Path(td, 'events').exists() else ''
+        return r.returncode, r.stdout + r.stderr, ev
+
+    def install_root(self, root, device='0x1df4'):
+        def put(rel, txt):
+            f = root / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(txt)
+        put('sys/bus/pci/devices/0000:01:00.0/vendor', '0x10de')
+        put('sys/bus/pci/devices/0000:01:00.0/device', device)
+        put('lib/firmware/nvidia/gv100/gr/fecs_sig.bin', 'STOCKFECS')
+        put('lib/firmware/nvidia/gv100/acr/bl.bin', 'STOCKBL')
+        put('lib/firmware/nvidia/gv100/acr/ucode_load.bin', 'STOCKUCODE')
+        put('proc/version', 'Linux version test (builder) #1 SMP\n')
+        (root / 'lib/modules' / os.uname().release / 'build').mkdir(parents=True)
+        (root / 'etc').mkdir(exist_ok=True)
+        return put
+
+    def test_install_dry_run_writes_nothing(self):
+        for args, extra in [(['--dry-run'], {}), (['--run'], {'CMP100_DRY_RUN': '1'})]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as td:
+                root, script, env = self.sandbox(td, 'install.sh')
+                self.install_root(root)
+                before = snapshot(root)
+                rc, out, ev = self.run_in(td, script, args, env, extra)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(changed_paths(before, snapshot(root)), [], out)
+                self.assertEqual(list(Path(td, 'scratch').iterdir()), [], 'scratch dir left behind')
+                calls = ev.splitlines()
+                for forbidden in ('install', 'apt-get', 'systemctl enable', 'systemctl disable',
+                                  'systemctl daemon-reload', 'systemctl start', 'insmod', 'modprobe'):
+                    self.assertFalse([c for c in calls if c.startswith(forbidden)], f'{forbidden} ran: {ev}')
+                # the checks that need scratch space ran there, not in the system tree
+                py = [c for c in calls if c.startswith('python3 ')]
+                self.assertEqual(len(py), 1, ev)
+                self.assertIn(f'--output {td}/scratch/', py[0])
+                self.assertIn(f'--ucode {td}/scratch/', py[0])
+                mk = [c for c in calls if c.startswith('make -C ')]
+                self.assertTrue(mk and all(f'-C {td}/scratch/' in c for c in mk), ev)
+                # and the plan names every change a real install makes
+                for want in (f'would run: install -m 0755 {ROOT}/sbin/cmp100-unlock {root}/usr/local/sbin/cmp100-unlock',
+                             f'would run: install -m 0644 {ROOT}/systemd/cmp100-unlock.service {root}/etc/systemd/system/',
+                             f'would run: install -m 0644 {ROOT}/cmp100-unlock.conf {root}/etc/cmp100-unlock.conf',
+                             f'would write {root}/var/lib/cmp100-unlock/manifest.env',
+                             'would run: systemctl enable cmp100-unlock.service',
+                             'dry run complete: nothing was changed'):
+                    self.assertIn(want, out)
+                if '--run' in args:
+                    self.assertIn('would run: systemctl start cmp100-unlock.service', out)
+
+    def test_install_dry_run_keeps_refusals(self):
+        def open_module(root, put):
+            put('proc/driver/nvidia/version', 'NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.1\n')
+
+        cases = [
+            ('no CMP 100-210', {'device': '0x1db4'}, None, {}),
+            ('open kernel module detected', {}, open_module, {}),
+            ('payload build failed', {}, None, {'MOCK_PAYLOAD_FAIL': '1'}),
+        ]
+        for msg, kw, pre, extra in cases:
+            with self.subTest(msg), tempfile.TemporaryDirectory() as td:
+                root, script, env = self.sandbox(td, 'install.sh')
+                put = self.install_root(root, **kw)
+                if pre:
+                    pre(root, put)
+                before = snapshot(root)
+                rc, out, ev = self.run_in(td, script, ['--dry-run'], env, extra)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(msg, out)
+                self.assertEqual(changed_paths(before, snapshot(root)), [])
+
+    def uninstall_root(self, root):
+        files = ['etc/systemd/system/cmp100-unlock.service', 'usr/local/sbin/cmp100-unlock',
+                 'usr/local/bin/cmp100-bench', 'etc/modprobe.d/cmp100-unlock.conf',
+                 'usr/lib/cmp100-unlock/gv100_nouveau_acr_hook.ko', 'etc/cmp100-unlock.conf',
+                 'var/log/cmp100-unlock/run-1.log', 'var/lib/cmp100-unlock/manifest.env']
+        for rel in files:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text('x')
+        for name, sub in [('fecs_sig.bin', 'gr'), ('bl.bin', 'acr'), ('ucode_load.bin', 'acr')]:
+            (root / 'var/lib/cmp100-unlock/stock').mkdir(parents=True, exist_ok=True)
+            (root / 'var/lib/cmp100-unlock/stock' / name).write_text('STOCK')
+            (root / 'lib/firmware/nvidia/gv100' / sub).mkdir(parents=True, exist_ok=True)
+            (root / 'lib/firmware/nvidia/gv100' / sub / name).write_text('PAYLOAD')
+
+    def test_uninstall_dry_run_writes_nothing(self):
+        for args, extra in [(['--dry-run', '--purge'], {}), (['--purge'], {'CMP100_DRY_RUN': '1'})]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as td:
+                root, script, env = self.sandbox(td, 'uninstall.sh')
+                self.uninstall_root(root)
+                before = snapshot(root)
+                rc, out, ev = self.run_in(td, script, args, env, extra)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(changed_paths(before, snapshot(root)), [])
+                self.assertEqual(ev, '', 'no stubbed command may run')
+                self.assertIn(f'would run: rm -rf {root}/usr/lib/cmp100-unlock', out)
+                self.assertIn(f'would run: rm -rf {root}/var/lib/cmp100-unlock {root}/etc/cmp100-unlock.conf', out)
+                self.assertIn(f'would run: cp -f {root}/var/lib/cmp100-unlock/stock/ucode_load.bin', out)
+                self.assertIn('would run: systemctl disable --now cmp100-unlock.service', out)
+                self.assertIn('dry run complete: nothing was changed', out)
+
+    def test_uninstall_without_flag_is_unchanged(self):
+        """Control: the same sandbox without --dry-run removes everything as before."""
+        with tempfile.TemporaryDirectory() as td:
+            root, script, env = self.sandbox(td, 'uninstall.sh')
+            self.uninstall_root(root)
+            # the runner may not be root; take the root check out of this copy only
+            text = script.read_text()
+            check = '[[ $EUID -eq 0 ]]'
+            self.assertIn(check, text)
+            script.write_text(text.replace(check, 'true'))
+            rc, out, ev = self.run_in(td, script, ['--purge'], env)
+            self.assertEqual(rc, 0, out)
+            self.assertIn('cmp100-unlock removed', out)
+            self.assertIn('systemctl disable --now cmp100-unlock.service', ev)
+            self.assertFalse((root / 'usr/lib/cmp100-unlock').exists())
+            self.assertFalse((root / 'var/lib/cmp100-unlock').exists())
+            self.assertFalse((root / 'usr/local/sbin/cmp100-unlock').exists())
+            self.assertEqual((root / 'lib/firmware/nvidia/gv100/acr/ucode_load.bin').read_text(), 'STOCK')
+
+    def test_rewrite_covers_every_system_path(self):
+        """Guard for the harness itself: no absolute system path survives the rewrite."""
+        leftover = re.compile(r'(?<![\w.$/}-])/(?:sys|proc|etc|lib|lib64|usr|var|run)(?:/|\b)')
+        for script in ('install.sh', 'uninstall.sh'):
+            with tempfile.TemporaryDirectory() as td:
+                root, out, env = self.sandbox(td, script)
+                body = out.read_text().split('\n', 1)[1]   # skip the shebang
+                self.assertEqual(leftover.findall(body), [], script)
 
 
 if __name__ == '__main__':

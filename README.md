@@ -176,6 +176,18 @@ The upstream CmpUnlocker project validated Debian 13 and Proxmox passthrough.
     sudo CMP100_HBM=877 cmp100-unlock  # also apply the optional +138 HBM offset (810 -> 877 MHz)
     cmp100-memclk read 0000:01:00.0  # current HBM VF offset and mem clock (optional helper)
     sudo ./uninstall.sh [--purge]
+    ./install.sh --dry-run           # preview: run every check, print what would change
+    sudo cmp100-unlock --dry-run     # preview the unlock (reads registers, writes nothing)
+    ./uninstall.sh --dry-run [--purge]
+
+**Dry run.** `--dry-run` (or `CMP100_DRY_RUN=1` in the environment) on `install.sh`,
+`uninstall.sh` and `cmp100-unlock` runs the same detection and safety checks as a real run and
+stops at the same refusals, then prints each change it would make (files installed or copied,
+firmware staged or restored, modules loaded or unloaded, sysfs, BAR0 and PCI config writes,
+`cmp100-memclk` clock offsets, services stopped or enabled) instead of making it. `install.sh`
+still derives the payloads and test-builds the hook, but only in a temp dir it deletes;
+`cmp100-unlock` needs root for its BAR0 reads and writes no log. The config file cannot turn a
+dry run on or off. Without the flag nothing changes in behaviour.
 
 Start with `cmp100-verify`. `cmp100-unlock status` reports what the cards say; `cmp100-verify`
 adds the environment around them, which is where the silent failures live - a driver-wide

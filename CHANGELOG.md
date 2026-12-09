@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Dry run.** `--dry-run` / `CMP100_DRY_RUN=1` for `install.sh`, `uninstall.sh` and
+  `cmp100-unlock`: every detection and safety check runs, each change is printed
+  instead of made. No behaviour change without the flag.
+- Tests: the harness now snapshots the whole fake root before and after each run, and
+  `install.sh` / `uninstall.sh` run against a fake root with logging stubs. 13 new
+  tests (39 total), including controls showing the same sandbox does change without
+  the flag.
+
 ## 1.1.1
 
 Two independent faults that both leave the link at Gen1 after a reboot. Found on a
