@@ -10,6 +10,7 @@
 #   cmp100-unlock --force    ignore a crash marker left by a hung prior run
 #   cmp100-unlock --gen2     use the signed-write Gen2 path instead of Gen3
 #   cmp100-unlock --no-pcie  Tensor only (--no-gen2 is an alias)
+#   cmp100-unlock --dry-run  run every check, print what would change, change nothing
 set -Eeuo pipefail
 
 VERSION=1.1.1
@@ -60,6 +61,10 @@ CMP100_STOP_SERVICES=${CMP100_STOP_SERVICES-}
 CMP100_RETRAIN_ATTEMPTS=${CMP100_RETRAIN_ATTEMPTS-3}
 CMP100_HBM=${CMP100_HBM-0}             # 877 = apply the HBM memory-clock lever, 0 = off (default)
 MEMCLK_TOOL=${CMP100_MEMCLK_TOOL:-cmp100-memclk}
+# Dry run: CMP100_DRY_RUN=1 in the environment or --dry-run. Fixed before the
+# config file is sourced, so the config can neither enable nor disable it.
+DRY_RUN=0
+[[ -n ${CMP100_DRY_RUN-} && ${CMP100_DRY_RUN-} != 0 ]] && DRY_RUN=1
 
 MODE=run
 FORCE=0
@@ -80,22 +85,28 @@ for arg in "$@"; do
         --no-gen2|--no-pcie) CMP100_PCIE=0 ;;
         --gen2) CMP100_PCIE=2 ;;
         --gen3) CMP100_PCIE=3 ;;
+        --dry-run) DRY_RUN=1 ;;
         --version) echo "cmp100-unlock $VERSION"; exit 0 ;;
-        -h|--help) sed -n '3,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '3,13p' "$0"; exit 0 ;;
         *) echo "unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
+readonly DRY_RUN
 
 say() { printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$*"; }
 die() { say "ERROR: $*"; exit 1; }
 warn() { say "WARNING: $*"; }
+plan() { say "DRY-RUN would: $*"; }
 sha_of() { sha256sum "$1" | awk '{print $1}'; }
 driver_of() {
     local link
     link=$(readlink "$PCI_ROOT/$1/driver" 2>/dev/null || true)
     printf '%s' "${link##*/}"
 }
-io_write() { printf '%s' "$1" > "$2"; }
+io_write() {
+    (( ! DRY_RUN )) || die "internal error: dry run tried to write $2"
+    printf '%s' "$1" > "$2"
+}
 
 # ---- MMIO via BAR0 (busybox devmem; works with the NVIDIA driver bound) ----
 bar0_of() { awk 'NR==1 {print $1; exit}' "$PCI_ROOT/$1/resource"; }
@@ -104,6 +115,7 @@ mmio_read() {  # bdf offset
     busybox devmem "$(printf '0x%x' "$((bar0 + $2))")" 32
 }
 mmio_write() { # bdf offset value
+    (( ! DRY_RUN )) || die "internal error: dry run tried an MMIO write on $1"
     local bar0; bar0=$(bar0_of "$1")
     busybox devmem "$(printf '0x%x' "$((bar0 + $2))")" 32 "$3" >/dev/null
 }
@@ -146,6 +158,10 @@ wait_driver() {
 
 # ---- firmware ----
 restore_stock() {
+    if (( DRY_RUN )); then
+        plan "restore stock firmware: $STOCK_FECS -> $(readlink -f "$FW_FECS"), $STOCK_BL -> $(readlink -f "$FW_BL"), $STOCK_UCODE -> $(readlink -f "$FW_UCODE")"
+        return 0
+    fi
     cp -f "$STOCK_FECS" "$(readlink -f "$FW_FECS")"
     cp -f "$STOCK_BL" "$(readlink -f "$FW_BL")"
     cp -f "$STOCK_UCODE" "$(readlink -f "$FW_UCODE")"
@@ -170,17 +186,27 @@ prepare_firmware() {
     for f in "$FW_FECS" "$FW_BL" "$FW_UCODE"; do
         if [[ ! -e $f && -f $f.zst ]]; then
             command -v zstd >/dev/null || die "need zstd to decompress $f.zst"
+            if (( DRY_RUN )); then plan "decompress $f.zst to $f"; continue; fi
             zstd -dcf "$f.zst" > "$f" && chmod 644 "$f"
             say "decompressed $f"
         fi
         [[ -f $f ]] || die "missing firmware $f (install linux-firmware)"
     done
 }
+# SHA of an active firmware file. Only a dry run can get here with the file still
+# .zst-compressed (prepare_firmware skipped the decompress): hash the content.
+fw_sha() {
+    if [[ ! -e $1 && -f $1.zst ]]; then
+        zstd -dc -- "$1.zst" | sha256sum | awk '{print $1}'
+    else
+        sha_of "$1"
+    fi
+}
 verify_active_firmware() {
     # Failsafe: active firmware must be stock. If a prior run died mid-way it
     # will be one of our payloads -> restore stock. Anything else -> refuse.
     local sha
-    sha=$(sha_of "$FW_UCODE")
+    sha=$(fw_sha "$FW_UCODE")
     if [[ $sha != "$STOCK_UCODE_SHA" ]]; then
         case $sha in
             "$CUSTOM_UCODE_SHA"|"$PCIE_POLICY_UCODE_SHA"|"$PCIE_VECTOR_UCODE_SHA")
@@ -189,8 +215,8 @@ verify_active_firmware() {
             *) die "active $FW_UCODE is neither stock nor a known payload (sha $sha); refusing" ;;
         esac
     fi
-    if [[ $(sha_of "$FW_FECS") != "$STOCK_FECS_SHA" || $(sha_of "$FW_BL") != "$STOCK_BL_SHA" ]]; then
-        if [[ $(sha_of "$FW_FECS") == "$CUSTOM_FECS_SHA" || $(sha_of "$FW_BL") == "$CUSTOM_BL_SHA" ]]; then
+    if [[ $(fw_sha "$FW_FECS") != "$STOCK_FECS_SHA" || $(fw_sha "$FW_BL") != "$STOCK_BL_SHA" ]]; then
+        if [[ $(fw_sha "$FW_FECS") == "$CUSTOM_FECS_SHA" || $(fw_sha "$FW_BL") == "$CUSTOM_BL_SHA" ]]; then
             warn 'active fecs/bl firmware is a cmp100 payload (interrupted run); restoring stock'
             restore_stock
         else
@@ -414,6 +440,102 @@ cleanup() {
     exit "$rc"
 }
 
+# ---- dry run (prints the plan; reads registers and config space, writes nothing) ----
+hexof() { printf '0x%x' "$1"; }
+plan_acr() { # bdf payload label reg expected   (mirrors acr_write)
+    local bdf=$1 payload=$2 label=$3 reg=$4 expected=$5
+    plan "$bdf: $label: insmod $HOOK bus=$((16#${bdf:5:2})) armed=1 replace_on_return=2 load_test_size=0x5d00"
+    plan "$bdf: $label: copy $CUSTOM_FECS -> $(readlink -f "$FW_FECS"), $CUSTOM_BL -> $(readlink -f "$FW_BL"), $payload -> $(readlink -f "$FW_UCODE")"
+    plan "$bdf: $label: bind nouveau, require a BOOT_RETURN with function_rc=0 and tensor 0x888 in dmesg, unbind nouveau"
+    plan "$bdf: $label: restore stock firmware, rmmod gv100_nouveau_acr_hook, require BAR0+$(hexof "$reg") == $(hexof "$expected")"
+}
+plan_gen2() { # bdf   (mirrors gen2_one)
+    local bdf=$1 root
+    root=$(parent_port "$bdf")
+    if (( $(pcie_sta_speed "$bdf") >= 2 )); then
+        say "$bdf: already Gen$(pcie_sta_speed "$bdf"); Gen2 stage would be skipped"; return 0
+    fi
+    (( $(pcie_cap_speed "$root") >= 2 )) || die "$bdf upstream port $root does not support Gen2"
+    plan "$bdf: unbind nvidia for the Gen2 signed writes (Tensor must read 0x888)"
+    if [[ $(mmio_read "$bdf" $REG_PCIE_POLICY) == 0x00000001 ]]; then
+        say "$bdf: policy 0x88610 already 1"
+    else
+        plan_acr "$bdf" "$POLICY_UCODE" 'PCIe policy 0x88610=1' $REG_PCIE_POLICY 1
+    fi
+    if [[ $(mmio_read "$bdf" $REG_PCIE_VECTOR) == 0x00000006 ]]; then
+        say "$bdf: vector 0x8872c already 6"
+    else
+        plan_acr "$bdf" "$VECTOR_UCODE" 'PCIe vector 0x8872c=6' $REG_PCIE_VECTOR 6
+    fi
+    if (( $(pcie_target_speed "$root") < 2 )); then
+        plan "$bdf: setpci -s $root CAP_EXP+30.w=0002:000f (upstream target Gen2; LnkCtl2 is $(setpci -s "$root" CAP_EXP+30.w); volatile, not restored until reboot)"
+    fi
+    plan "$bdf: bind nvidia, then up to $CMP100_RETRAIN_ATTEMPTS times: unbind nvidia, set the rate field and CHANGE_SPEED in BAR0+$(hexof $REG_XP_CONFIG) (now $(mmio_read "$bdf" $REG_XP_CONFIG)), retrain from $root if needed, bind nvidia; stop with an error if the link is not Gen2"
+}
+dry_run_plan() {
+    local bdf root cap module v
+    local -A reset_planned=()
+    say 'DRY-RUN: every preflight check passed; a real run would now:'
+    plan "write this boot's id to $MARKER (crash marker, removed on success)"
+    for module in nvidia_uvm nvidia_drm nvidia_modeset; do
+        if grep -q "^${module} " /proc/modules; then
+            if [[ $module == nvidia_drm ]]; then plan "rmmod $module (left unloaded)"; else plan "rmmod $module (reloaded afterwards)"; fi
+        fi
+    done
+    plan "write 0 to /sys/bus/pci/drivers_autoprobe (now $(</sys/bus/pci/drivers_autoprobe), restored afterwards)"
+    plan 'modprobe --config /dev/null nouveau modeset=2 noaccel=1 runpm=0 (bypasses the distro blacklist; unloaded afterwards)'
+    if (( CMP100_PCIE >= 3 )); then
+        for bdf in "${TARGETS[@]}"; do
+            root=$(parent_port "$bdf")
+            if (( $(pcie_sta_speed "$bdf") >= 3 )); then say "$bdf: already Gen3; Gen3 stage would be skipped"; continue; fi
+            cap=$(pcie_cap_speed "$root")
+            (( cap >= 3 )) || die "$bdf upstream port $root only supports Gen$cap"
+            [[ $(mmio_read "$bdf" $REG_FUSE_GEN23_DIS) == 0x00000000 && $(mmio_read "$bdf" $REG_FUSE_GEN3_DIS) == 0x00000000 ]] ||
+                die "$bdf has OPT_PCIE_BOOT_GEN23/GEN3_DISABLE fused; the CYA clear cannot lift Gen1 on this card (use --gen2)"
+            v=$(mmio_read "$bdf" $REG_PRIV_MISC_1)
+            reset_planned[$bdf]=1
+            plan "$bdf: unbind nvidia (driver_override=test-hold), secondary bus reset via $PCI_ROOT/$bdf/reset"
+            plan "$bdf: clear $(printf '0x%08x' $CYA_SPEED_MASK) in PRIV_MISC_1 BAR0+$(hexof $REG_PRIV_MISC_1) (reads $v now; re-read after the reset)"
+            if (( $(pcie_target_speed "$root") < 3 )); then
+                plan "$bdf: setpci -s $root CAP_EXP+30.w=0003:000f (upstream target Gen3; LnkCtl2 is $(setpci -s "$root" CAP_EXP+30.w); volatile, not restored until reboot)"
+            fi
+            plan "$bdf: setpci -s $bdf CAP_EXP+30.w=0003:000f, retrain from $root up to $CMP100_RETRAIN_ATTEMPTS times, stop with an error below Gen3, bind nvidia"
+        done
+    fi
+    for bdf in "${TARGETS[@]}"; do
+        plan "$bdf: unbind nvidia for the Tensor stage"
+        if [[ -n ${reset_planned[$bdf]:-} ]]; then
+            say "$bdf: the bus reset above returns Tensor to stock, so the signed write is needed"
+            plan_acr "$bdf" "$TENSOR_UCODE" 'Tensor unlock' $REG_TENSOR $((0x888))
+        elif [[ $(mmio_read "$bdf" $REG_TENSOR) == 0x00000888 ]]; then
+            say "$bdf: Tensor already unlocked; no signed write"
+        else
+            plan_acr "$bdf" "$TENSOR_UCODE" 'Tensor unlock' $REG_TENSOR $((0x888))
+        fi
+        plan "$bdf: bind nvidia"
+    done
+    if (( CMP100_PCIE == 2 )); then
+        for bdf in "${TARGETS[@]}"; do plan_gen2 "$bdf"; done
+    elif (( CMP100_PCIE >= 3 )); then
+        for bdf in "${TARGETS[@]}"; do
+            plan "$bdf: if the link is below Gen3 after the Tensor stage, fall back to the signed Gen2 path (policy/vector writes + retrain)"
+        done
+    fi
+    if [[ $CMP100_HBM == 877 ]]; then
+        for bdf in "${TARGETS[@]}"; do
+            if command -v "$MEMCLK_TOOL" >/dev/null 2>&1; then
+                plan "$bdf: $MEMCLK_TOOL apply $bdf (NVML memory-clock offset +138 -> 877 MHz; reset again if it fails)"
+            else
+                warn "$bdf: CMP100_HBM set but $MEMCLK_TOOL not installed; HBM stage would be skipped"
+            fi
+        done
+    elif [[ -n $CMP100_HBM && $CMP100_HBM != 0 ]]; then
+        warn "CMP100_HBM=$CMP100_HBM unsupported; only 877 (enable) or 0 (off) are recognized"
+    fi
+    plan 'finish: restore stock firmware if dirty, rmmod the hook and nouveau, restore autoprobe, reload unloaded modules, restart stopped services, remove the marker'
+    say 'DRY-RUN complete: nothing was changed'
+}
+
 # =============================== main ===============================
 [[ $EUID -eq 0 ]] || die 'run as root'
 [[ -r $MANIFEST ]] || die "missing $MANIFEST; run install.sh"
@@ -433,13 +555,22 @@ if [[ $MODE == status ]]; then
     exit 0
 fi
 
-mkdir -p "$LOGDIR" "$STATE_DIR"
-LOG=$LOGDIR/run-$(date -u +%Y%m%dT%H%M%SZ).log
-exec > >(tee -a "$LOG") 2>&1
-say "cmp100-unlock $VERSION targets: ${TARGETS[*]} pcie=Gen$CMP100_PCIE"
+if (( DRY_RUN )); then
+    LOG='(none: dry run)'
+    say "cmp100-unlock $VERSION DRY RUN, nothing will be changed. targets: ${TARGETS[*]} pcie=Gen$CMP100_PCIE"
+else
+    mkdir -p "$LOGDIR" "$STATE_DIR"
+    LOG=$LOGDIR/run-$(date -u +%Y%m%dT%H%M%SZ).log
+    exec > >(tee -a "$LOG") 2>&1
+    say "cmp100-unlock $VERSION targets: ${TARGETS[*]} pcie=Gen$CMP100_PCIE"
+fi
 
 grep -qw 'cmp100.skip' /proc/cmdline && { say 'cmp100.skip on kernel cmdline; doing nothing'; exit 0; }
-exec 9>"$LOCK"; flock -n 9 || die 'another cmp100-unlock is running'
+if (( ! DRY_RUN )); then
+    exec 9>"$LOCK"; flock -n 9 || die 'another cmp100-unlock is running'
+elif [[ -e $LOCK ]]; then
+    exec 9<"$LOCK"; flock -n 9 || die 'another cmp100-unlock is running'
+fi
 if [[ -f $MARKER ]]; then
     if [[ $(<"$MARKER") != "$(<"$BOOT_ID_FILE")" ]] && (( ! FORCE )); then
         die "a previous run did not finish (marker $MARKER from another boot). Check $LOGDIR and dmesg; rerun with --force or delete the marker."
@@ -470,6 +601,11 @@ ensure_nvidia_bound() {
     [[ $(driver_of "$bdf") == nvidia ]]
 }
 for bdf in "${TARGETS[@]}"; do
+    if (( DRY_RUN )) && [[ $(driver_of "$bdf") != nvidia ]]; then
+        [[ -d /sys/module/nvidia ]] || plan 'modprobe nvidia'
+        plan "bind $bdf to nvidia (now '$(driver_of "$bdf")'); a real run stops with an error if it is not bound within 30 s"
+        continue
+    fi
     ensure_nvidia_bound "$bdf" || die "$bdf must start bound to nvidia (is: '$(driver_of "$bdf")')"
     wait_nvidia_bdf "$bdf" || die "$bdf bound to nvidia but not visible in nvidia-smi"
 done
@@ -488,16 +624,26 @@ fi
 # ---- quiesce ----
 for unit in $CMP100_STOP_SERVICES; do
     if systemctl is-active --quiet "$unit"; then
-        STOPPED_SERVICES+=("$unit"); say "stopping $unit"
+        STOPPED_SERVICES+=("$unit")
+        if (( DRY_RUN )); then plan "systemctl stop $unit (started again afterwards)"; continue; fi
+        say "stopping $unit"
         timeout 60 systemctl stop "$unit" || die "could not stop $unit"
     fi
 done
 if systemctl is-active --quiet nvidia-persistenced.service; then
-    PERSISTENCED_WAS_ACTIVE=1; systemctl stop nvidia-persistenced.service
+    PERSISTENCED_WAS_ACTIVE=1
+    if (( DRY_RUN )); then plan 'systemctl stop nvidia-persistenced.service (started again afterwards)'; else systemctl stop nvidia-persistenced.service; fi
 fi
-assert_quiescent
+if (( ! DRY_RUN )); then
+    assert_quiescent
+elif ! (assert_quiescent); then
+    # The services above are still running in a dry run and may be the holders.
+    (( ${#STOPPED_SERVICES[@]} || PERSISTENCED_WAS_ACTIVE )) || die 'a real run would refuse here'
+    warn 'a real run re-checks after stopping the services above and refuses if a node is still open'
+fi
 [[ ! -d /sys/module/nouveau ]] || die 'nouveau already loaded with unknown parameters; refusing'
 [[ ! -d /sys/module/gv100_nouveau_acr_hook ]] || die 'stale hook loaded; refusing'
+if (( DRY_RUN )); then dry_run_plan; exit 0; fi
 trap cleanup EXIT
 MUTATED=1
 printf '%s' "$(<"$BOOT_ID_FILE")" > "$MARKER"
